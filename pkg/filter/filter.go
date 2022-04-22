@@ -39,3 +39,7 @@ func ApplyFilters(row map[string]string, rules []FilterRule) bool {
 }
 
 // CompileRegexFilter checks whether a pattern compiles successfully.
+func CompileRegexFilter(pattern string) bool {
+	_, err := regexp.Compile(pattern)
+	return err == nil
+}
