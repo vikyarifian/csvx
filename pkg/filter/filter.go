@@ -13,3 +13,29 @@ type FilterRule struct {
 }
 
 // ApplyFilters evaluates the row against the list of FilterRules.
+func ApplyFilters(row map[string]string, rules []FilterRule) bool {
+	for _, rule := range rules {
+		val, exists := row[rule.ColumnName]
+		switch rule.Operator {
+		case "equals":
+			if val != rule.Value {
+				return false
+			}
+		case "not_empty":
+			if !exists || strings.TrimSpace(val) == "" {
+				return false
+			}
+		case "regex":
+			re, err := regexp.Compile(rule.Value)
+			if err != nil {
+				return false
+			}
+			if !re.MatchString(val) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// CompileRegexFilter checks whether a pattern compiles successfully.
