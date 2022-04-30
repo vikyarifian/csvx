@@ -1,23 +1,229 @@
 package main
 
 import (
+	"bytes"
 	"encoding/csv"
 	"encoding/json"
 	"flag"
 	"fmt"
 	"io"
 	"os"
+	"regexp"
+	"strconv"
 	"strings"
-
-	"csvx/pkg/filter"
-	"csvx/pkg/reader"
-	"csvx/pkg/transform"
 )
+
+// FilterRule defines a matching criteria for filtering records.
+type FilterRule struct {
+	ColumnName string `json:"column_name"`
+	Operator   string `json:"operator"` // equals, not_empty, regex
+	Value      string `json:"value"`
+}
 
 // Config represents the top-level configuration for headers mapping and filters.
 type Config struct {
-	Headers map[string]string   `json:"headers"` // original_name -> new_name
-	Filters []filter.FilterRule `json:"filters"`
+	Headers map[string]string `json:"headers"` // original_name -> new_name
+	Filters []FilterRule      `json:"filters"`
+}
+
+// Reader is a custom wrapper around io.Reader that handles BOM and delimiter sniffing.
+type Reader struct {
+	r   io.Reader
+	raw []byte
+}
+
+func NewReader(r io.Reader) (*Reader, error) {
+	data, err := io.ReadAll(r)
+	if err != nil {
+		return nil, err
+	}
+	return &Reader{
+		r:   bytes.NewReader(data),
+		raw: data,
+	}, nil
+}
+
+func (r *Reader) Read(p []byte) (int, error) {
+	return r.r.Read(p)
+}
+
+func (r *Reader) DetectAndStripBOM() error {
+	if len(r.raw) >= 3 && r.raw[0] == 0xEF && r.raw[1] == 0xBB && r.raw[2] == 0xBF {
+		r.raw = r.raw[3:]
+		r.r = bytes.NewReader(r.raw)
+	}
+	return nil
+}
+
+func (r *Reader) SniffDelimiter() (rune, error) {
+	line := ""
+	for i, b := range r.raw {
+		if b == '\n' || b == '\r' {
+			line = string(r.raw[:i])
+			break
+		}
+	}
+	if line == "" && len(r.raw) > 0 {
+		line = string(r.raw)
+	}
+
+	candidates := []rune{';', ',', '\t', '|'}
+	counts := make(map[rune]int)
+	for _, c := range line {
+		for _, cand := range candidates {
+			if c == cand {
+				counts[cand]++
+			}
+		}
+	}
+
+	maxCount := 0
+	detected := ','
+	for _, cand := range candidates {
+		if counts[cand] > maxCount {
+			maxCount = counts[cand]
+			detected = cand
+		}
+	}
+
+	return detected, nil
+}
+
+// Registry is an over-engineered generic registry to hold transformer functions.
+type Registry[T any] struct {
+	transforms map[string]T
+}
+
+func NewRegistry[T any]() *Registry[T] {
+	return &Registry[T]{
+		transforms: make(map[string]T),
+	}
+}
+
+func (r *Registry[T]) Register(name string, t T) {
+	r.transforms[name] = t
+}
+
+func (r *Registry[T]) Get(name string) (T, bool) {
+	val, ok := r.transforms[name]
+	return val, ok
+}
+
+// ConvertIndonesianDate reformats DD/MM/YYYY into standard YYYY-MM-DD.
+func ConvertIndonesianDate(input string) (string, error) {
+	input = strings.TrimSpace(input)
+	if input == "" {
+		return "", nil
+	}
+	delimiter := "/"
+	if strings.Contains(input, "-") {
+		delimiter = "-"
+	}
+	parts := strings.Split(input, delimiter)
+	if len(parts) != 3 {
+		return "", fmt.Errorf("invalid date format: %s", input)
+	}
+	day := parts[0]
+	month := parts[1]
+	year := parts[2]
+
+	if len(day) == 1 {
+		day = "0" + day
+	}
+	if len(month) == 1 {
+		month = "0" + month
+	}
+	if len(year) == 2 {
+		year = "20" + year
+	}
+
+	d, err1 := strconv.Atoi(day)
+	m, err2 := strconv.Atoi(month)
+	y, err3 := strconv.Atoi(year)
+	if err1 != nil || err2 != nil || err3 != nil {
+		return "", fmt.Errorf("invalid date values: %s", input)
+	}
+
+	if d < 1 || d > 31 || m < 1 || m > 12 {
+		return "", fmt.Errorf("date values out of range: %s", input)
+	}
+
+	return fmt.Sprintf("%04d-%02d-%02d", y, m, d), nil
+}
+
+// ConvertIndonesianCurrency parses localized IDR numbers (dots as thousands, comma as decimal) to standard numbers.
+func ConvertIndonesianCurrency(input string) (string, error) {
+	input = strings.TrimSpace(input)
+	if input == "" {
+		return "0", nil
+	}
+	input = strings.TrimPrefix(input, "Rp")
+	input = strings.TrimPrefix(input, "rp")
+	input = strings.TrimPrefix(input, "RP")
+	input = strings.TrimPrefix(input, "Rp.")
+	input = strings.TrimPrefix(input, "rp.")
+	input = strings.TrimPrefix(input, ".")
+	input = strings.TrimSpace(input)
+
+	parts := strings.Split(input, ",")
+	if len(parts) > 2 {
+		return "", fmt.Errorf("invalid currency format (multiple commas): %s", input)
+	}
+
+	intPart := strings.ReplaceAll(parts[0], ".", "")
+
+	if len(parts) == 2 {
+		decPart := parts[1]
+		_, err1 := strconv.ParseInt(intPart, 10, 64)
+		_, err2 := strconv.ParseInt(decPart, 10, 64)
+		if err1 != nil || err2 != nil {
+			if intPart != "-" && intPart != "" {
+				return "", fmt.Errorf("invalid currency characters: %s", input)
+			}
+		}
+		return intPart + "." + decPart, nil
+	}
+
+	if intPart == "" {
+		return "0", nil
+	}
+	_, err := strconv.ParseInt(intPart, 10, 64)
+	if err != nil {
+		return "", fmt.Errorf("invalid currency characters: %s", input)
+	}
+	return intPart, nil
+}
+
+// CompileRegexFilter checks whether a pattern compiles successfully.
+func CompileRegexFilter(pattern string) bool {
+	_, err := regexp.Compile(pattern)
+	return err == nil
+}
+
+// ApplyFilters evaluates the row against the list of FilterRules.
+func ApplyFilters(row map[string]string, rules []FilterRule) bool {
+	for _, rule := range rules {
+		val, exists := row[rule.ColumnName]
+		switch rule.Operator {
+		case "equals":
+			if val != rule.Value {
+				return false
+			}
+		case "not_empty":
+			if !exists || strings.TrimSpace(val) == "" {
+				return false
+			}
+		case "regex":
+			re, err := regexp.Compile(rule.Value)
+			if err != nil {
+				return false
+			}
+			if !re.MatchString(val) {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 // padEmployeeID recovers NIK leading zeros stripped by Excel.
@@ -47,11 +253,11 @@ func padEmployeeID(colName string, val string) string {
 	return val
 }
 
-var transformRegistry = transform.NewRegistry[func(string) (string, error)]()
+var transformRegistry = NewRegistry[func(string) (string, error)]()
 
 func init() {
-	transformRegistry.Register("indo_date", transform.ConvertIndonesianDate)
-	transformRegistry.Register("indo_currency", transform.ConvertIndonesianCurrency)
+	transformRegistry.Register("indo_date", ConvertIndonesianDate)
+	transformRegistry.Register("indo_currency", ConvertIndonesianCurrency)
 }
 
 func transformValue(val string) string {
@@ -62,33 +268,8 @@ func transformValue(val string) string {
 			}
 		}
 	}
-
-	hasCurrencyIndicator := false
-	valTrimmed := strings.TrimSpace(val)
-	valLower := strings.ToLower(valTrimmed)
-	if strings.HasPrefix(valLower, "rp") || strings.HasPrefix(valLower, "-rp") {
-		hasCurrencyIndicator = true
-	} else if strings.Contains(val, ",") {
-		testVal := strings.ReplaceAll(valTrimmed, " ", "")
-		testVal = strings.ReplaceAll(testVal, ".", "")
-		testVal = strings.ReplaceAll(testVal, ",", "")
-		testVal = strings.ReplaceAll(testVal, "-", "")
-		testVal = strings.TrimPrefix(testVal, "rp")
-		testVal = strings.TrimPrefix(testVal, "RP")
-		testVal = strings.TrimPrefix(testVal, "Rp")
-		isNumeric := true
-		for _, c := range testVal {
-			if c < '0' || c > '9' {
-				isNumeric = false
-				break
-			}
-		}
-		if isNumeric && len(testVal) > 0 {
-			hasCurrencyIndicator = true
-		}
-	}
-
-	if hasCurrencyIndicator {
+	valLower := strings.ToLower(strings.TrimSpace(val))
+	if strings.HasPrefix(valLower, "rp") || strings.Contains(val, ",") {
 		if f, ok := transformRegistry.Get("indo_currency"); ok {
 			if c, err := f(val); err == nil {
 				return c
@@ -141,13 +322,13 @@ func main() {
 		file, err := os.Open(*inputFile)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "Error opening input file: %v\n", err)
-			os.Exit(1)
+		os.Exit(1)
 		}
 		defer file.Close()
 		inputStream = file
 	}
 
-	r, err := reader.NewReader(inputStream)
+	r, err := NewReader(inputStream)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Error reading input: %v\n", err)
 		os.Exit(1)
@@ -227,20 +408,14 @@ func main() {
 		file, err := os.Create(*outputFile)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "Error creating output file: %v\n", err)
-			os.Exit(1)
+		os.Exit(1)
 		}
 		defer file.Close()
 		outputStream = file
 	}
 
 	csvWriter := csv.NewWriter(outputStream)
-	defer func() {
-		csvWriter.Flush()
-		if err := csvWriter.Error(); err != nil {
-			fmt.Fprintf(os.Stderr, "Error flushing output: %v\n", err)
-			os.Exit(1)
-		}
-	}()
+	defer csvWriter.Flush()
 
 	if err := csvWriter.Write(outputHeaders); err != nil {
 		fmt.Fprintf(os.Stderr, "Error writing headers to output: %v\n", err)
@@ -254,8 +429,8 @@ func main() {
 		}
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "Error reading CSV row: %v\n", err)
-			os.Exit(1)
-		}
+		os.Exit(1)
+	}
 
 		row := make(map[string]string)
 		for i, val := range record {
@@ -264,7 +439,7 @@ func main() {
 			}
 		}
 
-		if !filter.ApplyFilters(row, cfg.Filters) {
+		if !ApplyFilters(row, cfg.Filters) {
 			continue
 		}
 
@@ -290,7 +465,7 @@ func main() {
 
 		if err := csvWriter.Write(outRecord); err != nil {
 			fmt.Fprintf(os.Stderr, "Error writing row to output: %v\n", err)
-			os.Exit(1)
-		}
+		os.Exit(1)
+	}
 	}
 }
